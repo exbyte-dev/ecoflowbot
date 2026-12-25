@@ -28,14 +28,19 @@ class Config:
     # EcoFlow API host — use "https://api-e.ecoflow.com" for Europe
     api_host: str
 
-    # Watts threshold to consider AC charging as "started" (avoids noise near 0)
-    charging_watts_threshold: float
+    # "live" (pushes every few seconds) or "saver" (a check every poll_minutes).
+    # Only the starting value: /mode and the status button change it.
+    mode: str
+    poll_minutes: float
 
-    # AC output configuration sent with toggle commands
-    # Most of the world uses 220–240 V / 50 Hz; North America uses 120 V / 60 Hz (out_freq 2)
-    ac_out_voltage: int
-    ac_out_freq: int    # 1 = 50 Hz, 2 = 60 Hz
-    ac_xboost: bool     # X-Boost allows running appliances above rated watts
+    # Alert when the grid voltage goes above this
+    high_volts: float
+
+    # Who may switch outputs and change the mode (empty = everyone who can use the commands)
+    allowed_user_ids: frozenset[int]
+
+    # AC settings sent along with /ac. Anything not set keeps the station's own setting.
+    ac_settings: dict[str, int]
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -70,10 +75,31 @@ class Config:
             dm_user_id = 0
 
         api_host = os.getenv("ECOFLOW_API_HOST", "https://api.ecoflow.com").strip().rstrip("/")
-        charging_threshold = float(os.getenv("CHARGING_WATTS_THRESHOLD", "10"))
-        ac_out_voltage = int(os.getenv("AC_OUT_VOLTAGE", "230"))
-        ac_out_freq = int(os.getenv("AC_OUT_FREQ", "1"))
-        ac_xboost = os.getenv("AC_XBOOST", "true").strip().lower() not in {"0", "false", "no"}
+
+        def number(key: str, default: str) -> float:
+            raw = os.getenv(key, "").strip() or default
+            try:
+                return float(raw)
+            except ValueError:
+                raise EnvironmentError(f"{key} must be a number") from None
+
+        mode = (os.getenv("ECOFLOW_MODE", "").strip() or "live").lower()
+        if mode not in ("live", "saver"):
+            raise EnvironmentError("ECOFLOW_MODE must be live or saver")
+        poll_minutes = max(1.0, number("ECOFLOW_POLL_MINUTES", "5"))
+        high_volts = number("HIGH_VOLTAGE_ALERT", "260")
+
+        allowed = os.getenv("DISCORD_ALLOWED_USER_IDS", "").replace(",", " ").split()
+        if not all(user_id.isdigit() for user_id in allowed):
+            raise EnvironmentError("DISCORD_ALLOWED_USER_IDS must be user IDs separated by commas")
+
+        ac_settings = {}
+        if os.getenv("AC_OUT_VOLTAGE", "").strip():
+            ac_settings["out_voltage"] = int(number("AC_OUT_VOLTAGE", ""))
+        if os.getenv("AC_OUT_FREQ", "").strip():
+            ac_settings["out_freq"] = int(number("AC_OUT_FREQ", ""))
+        if xboost := os.getenv("AC_XBOOST", "").strip().lower():
+            ac_settings["xboost"] = int(xboost not in {"0", "false", "no"})
 
         return cls(
             ecoflow_access_key=access_key,
@@ -83,8 +109,9 @@ class Config:
             discord_channel_id=channel_id,
             discord_dm_user_id=dm_user_id,
             api_host=api_host,
-            charging_watts_threshold=charging_threshold,
-            ac_out_voltage=ac_out_voltage,
-            ac_out_freq=ac_out_freq,
-            ac_xboost=ac_xboost,
+            mode=mode,
+            poll_minutes=poll_minutes,
+            high_volts=high_volts,
+            allowed_user_ids=frozenset(map(int, allowed)),
+            ac_settings=ac_settings,
         )

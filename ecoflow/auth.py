@@ -1,131 +1,89 @@
 """
-EcoFlow Developer API authentication.
-
-Uses HMAC-SHA256 signed requests with accessKey/secretKey to obtain
-temporary MQTT credentials from the EcoFlow REST API.
+EcoFlow Open API over HTTPS: signed requests, device snapshots and the
+short-lived MQTT login.
 
 Reference: https://developer.ecoflow.com/us/document/generalInfo
 """
 
 import hashlib
 import hmac
-import logging
 import random
+import threading
 import time
 from dataclasses import dataclass
 
 import requests
 
-logger = logging.getLogger(__name__)
 
-
-def _hmac_sha256(data: str, key: str) -> str:
-    """Compute HMAC-SHA256 hex digest."""
-    digest = hmac.new(
-        key.encode("utf-8"),
-        data.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    return "".join(format(b, "02x") for b in digest)
-
-
-def _build_headers(access_key: str, secret_key: str, params: dict | None = None) -> dict:
-    """
-    Build the signed request headers required by every EcoFlow API call.
-
-    The signature covers all query/body parameters (sorted alphabetically)
-    plus the three meta-fields: accessKey, nonce, timestamp.
-    """
-    nonce = str(random.randint(100_000, 999_999))
-    timestamp = str(int(time.time() * 1000))
-
-    sign_parts: list[str] = []
-    if params:
-        for key in sorted(params.keys()):
-            sign_parts.append(f"{key}={params[key]}")
-
-    sign_parts += [
-        f"accessKey={access_key}",
-        f"nonce={nonce}",
-        f"timestamp={timestamp}",
-    ]
-    sign_str = "&".join(sign_parts)
-    sign = _hmac_sha256(sign_str, secret_key)
-
-    return {
-        "accessKey": access_key,
-        "nonce": nonce,
-        "timestamp": timestamp,
-        "sign": sign,
-    }
+class EcoFlowError(Exception):
+    """EcoFlow couldn't be reached or refused the request."""
 
 
 @dataclass
 class MqttCredentials:
-    """Credentials returned by the EcoFlow certification endpoint."""
-    username: str      # certificateAccount
-    password: str      # certificatePassword
-    host: str          # mqtt broker host
-    port: int          # mqtt broker port (usually 8883)
-    protocol: str      # usually "mqtts"
+    username: str
+    password: str
+    host: str
+    port: int
+    tls: bool
 
 
-def get_device_quota(api_host: str, access_key: str, secret_key: str, device_sn: str) -> dict:
-    """
-    Call GET /iot-open/sign/device/quota/all to retrieve all current device properties.
+class EcoFlowApi:
+    """Signed client. One session is shared, so a batch of calls costs one TLS handshake."""
 
-    Returns a flat dict of property key → value pairs (same dot-notation format
-    used by the MQTT stream cache, e.g. {"pd.soc": 85, "inv.inputWatts": 0, ...}).
+    def __init__(self, host: str, access_key: str, secret_key: str) -> None:
+        self.access_key = access_key
+        self._host = host.rstrip("/")
+        self._secret_key = secret_key
+        self._session = requests.Session()
+        self._lock = threading.Lock()
 
-    Raises:
-        requests.HTTPError: on non-2xx HTTP responses
-        ValueError: if the EcoFlow API returns a non-zero error code
-    """
-    url = f"{api_host}/iot-open/sign/device/quota/all"
-    params = {"sn": device_sn}
-    headers = _build_headers(access_key, secret_key, params)
+    def _headers(self, params: dict) -> dict:
+        """Sign the sorted parameters followed by accessKey, nonce and timestamp."""
+        meta = {
+            "accessKey": self.access_key,
+            "nonce": str(random.randint(100_000, 999_999)),
+            "timestamp": str(int(time.time() * 1000)),
+        }
+        parts = [f"{k}={params[k]}" for k in sorted(params)] + [f"{k}={v}" for k, v in meta.items()]
+        sign = hmac.new(self._secret_key.encode(), "&".join(parts).encode(), hashlib.sha256).hexdigest()
+        return {**meta, "sign": sign}
 
-    logger.info("Fetching device quota from %s (sn=%s)", url, device_sn)
-    response = requests.get(url, headers=headers, params=params, timeout=15)
-    response.raise_for_status()
+    def _get(self, path: str, **params: str):
+        try:
+            with self._lock:
+                response = self._session.get(
+                    f"{self._host}/iot-open/sign{path}",
+                    headers=self._headers(params), params=params, timeout=15,
+                )
+            response.raise_for_status()
+            body = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise EcoFlowError(f"Can't reach EcoFlow ({type(exc).__name__})") from exc
+        if str(body.get("code")) != "0":
+            raise EcoFlowError(f"EcoFlow says: {body.get('message', 'unknown error')} (code {body.get('code')})")
+        return body.get("data")
 
-    body = response.json()
-    code = body.get("code")
-    if code != "0":
-        raise ValueError(
-            f"EcoFlow API error (code={code}): {body.get('message', 'Unknown error')}"
-        )
+    def snapshot(self, device_sn: str) -> dict:
+        """Every property as flat keys ("pd.soc"). An offline station returns its old values."""
+        return self._get("/device/quota/all", sn=device_sn) or {}
 
-    return body["data"]
+    def device(self, device_sn: str) -> dict:
+        """The device's entry in the account's list: deviceName, online, ..."""
+        for device in self._get("/device/list") or []:
+            if device.get("sn") == device_sn:
+                return device
+        raise EcoFlowError("DEVICE_SN isn't on this EcoFlow account")
 
-
-def get_mqtt_credentials(api_host: str, access_key: str, secret_key: str) -> MqttCredentials:
-    """
-    Call GET /iot-open/sign/certification to retrieve MQTT broker credentials.
-
-    Raises:
-        requests.HTTPError: on non-2xx HTTP responses
-        ValueError: if the EcoFlow API returns a non-zero error code
-    """
-    url = f"{api_host}/iot-open/sign/certification"
-    headers = _build_headers(access_key, secret_key)
-
-    logger.info("Fetching MQTT credentials from %s", url)
-    response = requests.get(url, headers=headers, timeout=15)
-    response.raise_for_status()
-
-    body = response.json()
-    code = body.get("code")
-    if code != "0":
-        raise ValueError(
-            f"EcoFlow API error (code={code}): {body.get('message', 'Unknown error')}"
-        )
-
-    data = body["data"]
-    return MqttCredentials(
-        username=data["certificateAccount"],
-        password=data["certificatePassword"],
-        host=data["url"],
-        port=int(data["port"]),
-        protocol=data.get("protocol", "mqtts"),
-    )
+    def mqtt_credentials(self) -> MqttCredentials:
+        data = self._get("/certification") or {}
+        try:
+            return MqttCredentials(
+                username=data["certificateAccount"],
+                password=data["certificatePassword"],
+                host=data["url"],
+                port=int(data["port"]),
+                tls=data.get("protocol", "mqtts") != "mqtt",
+            )
+        except (KeyError, ValueError) as exc:
+            raise EcoFlowError("Unexpected MQTT login from EcoFlow") from exc

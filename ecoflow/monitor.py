@@ -1,499 +1,357 @@
 """
-EcoFlow MQTT monitor.
+Keeps an up-to-date reading of the station and reports what matters.
 
-Subscribes to the real-time device data stream, caches all device state,
-and detects charging state transitions.  Also publishes set-commands back
-to the device via the MQTT /set topic.
+Two modes, switchable while running:
+    live   the station's MQTT pushes, every few seconds
+    saver  one HTTPS snapshot every few minutes; pushes only while a switch
+           is waiting for the station's answer
 
-MQTT topics (EcoFlow Open API):
-    Subscribe: /open/{certificateAccount}/{device_sn}/quota  – device telemetry
-    Publish:   /open/{certificateAccount}/{device_sn}/set    – control commands
-
-Charging state values (bms_emsStatus.chgState):
-    0 = Idle / not charging
-    1 = Constant-current charging
-    2 = Constant-voltage charging
-    3 = Constant-current discharging
-    4 = Discharging
+Everything here runs on background threads. Events reach the bot through
+on_event(name, state, seconds), with these names:
+    grid_lost, grid_restored       seconds = how long the previous state lasted (0 = unknown)
+    voltage_high, voltage_normal
+    offline, online
 """
 
+import hashlib
 import json
 import logging
 import random
+import socket
 import ssl
 import threading
-import uuid
+import time
 from collections.abc import Callable
 from typing import Any
 
 import paho.mqtt.client as mqtt
 
-from .auth import MqttCredentials
+from .auth import EcoFlowApi, EcoFlowError
+from .state import DeviceState, family_of
 
 logger = logging.getLogger(__name__)
 
+LIVE, SAVER = "live", "saver"
+QUIET_SECONDS = 180      # live mode without pushes for this long: take a snapshot
+CONFIRM_SECONDS = 12     # how long the station gets to confirm a switch
+GRID_SETTLE = 6          # a change must last this long to count, so a flicker isn't an alert
+OFFLINE_SETTLE = 180
+VOLTAGE_CLEAR = 300
+VOLTAGE_MARGIN = 5
+TICK = 1.0
+
+_TYPE_CODES = {
+    "pdStatus": "pd", "mpptStatus": "mppt", "invStatus": "inv",
+    "emsStatus": "bms_emsStatus", "bmsStatus": "bms_bmsStatus", "bmsInfo": "bms_bmsInfo",
+}
+_MODULES = {1: "pd", 3: "inv", 5: "mppt"}  # 2 is ambiguous without a typeCode
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
-    """
-    Recursively flatten a nested dict into dot-notation keys.
-        {"bms_emsStatus": {"chgState": 1}} → {"bms_emsStatus.chgState": 1}
-    """
-    result: dict[str, Any] = {}
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            full_key = f"{prefix}.{k}" if prefix else k
-            result.update(_flatten(v, full_key))
-    else:
-        result[prefix] = obj
-    return result
-
-
-def _coerce_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-# Only chgState value that means "actively charging" on Delta 2 family.
-# (0 = idle, 1 = charging, 2 = discharging)
-_CHARGING_CHG_STATE = 1
-
-
-def _is_charging(
-    flat: dict[str, Any],
-    watts_threshold: float,
-    previous: bool | None = None,
-) -> bool | None:
-    """
-    Determine if grid (AC) power is flowing into the device.
-
-    Uses hysteresis to avoid flapping near the threshold: once "charging",
-    watts must drop below (threshold - 5) to flip off; once "idle", watts
-    must rise above threshold to flip on.
-
-    Also suppresses transitions when the battery is at 100% SOC — the BMS
-    pulses AC on/off during its top-off cycle, which would otherwise spam
-    notifications.
-    """
-    ac_in = _coerce_float(flat.get("inv.inputWatts"))
-
-    # At 100% SOC, the device cycles AC input on/off for maintenance.
-    # Hold whatever state we had; don't treat the pulsing as grid events.
-    soc = _coerce_float(flat.get("pd.soc"))
-    if soc is not None and soc >= 100 and previous is not None:
-        return previous
-
-    if ac_in is not None:
-        if previous is True:
-            # Currently charging — need to drop well below threshold to flip off.
-            return ac_in > (watts_threshold - 5)
+def _flatten(obj: dict, prefix: str = "") -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for key, value in obj.items():
+        name = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            flat.update(_flatten(value, name))
         else:
-            # Currently idle or unknown — need to exceed threshold to flip on.
-            return ac_in > watts_threshold
-
-    # Fallback: BMS charging state (only if AC watts haven't arrived).
-    chg_state = flat.get("bms_emsStatus.chgState")
-    if chg_state is not None:
-        try:
-            return int(chg_state) == _CHARGING_CHG_STATE
-        except (ValueError, TypeError):
-            pass
-
-    return None
-
-# ---------------------------------------------------------------------------
-# DeviceState — typed snapshot of the latest cached values
-# ---------------------------------------------------------------------------
-
-class DeviceState:
-    """
-    A frozen snapshot of everything the monitor knows about the device.
-    All fields are None when data hasn't arrived yet.
-    """
-
-    __slots__ = (
-        "soc",
-        "watts_in",
-        "watts_out",
-        "ac_in_watts",
-        "ac_out_watts",
-        "ac_in_voltage",
-        "ac_in_freq",
-        "ac_out_enabled",
-        "ac_out_voltage",
-        "ac_out_freq",
-        "usb_out_enabled",
-        "dc_out_enabled",
-        "chg_state",
-        "chg_remain_min",
-        "dsg_remain_min",
-        "inv_temp_c",
-        "is_charging",
-        # Solar / MPPT
-        "solar_watts",
-        # Per-port output watts
-        "usb1_watts",
-        "usb2_watts",
-        "qc_usb1_watts",
-        "qc_usb2_watts",
-        "typec1_watts",
-        "typec2_watts",
-        "car_watts",
-        # Battery health
-        "batt_temp_c",
-        "batt_soh",
-        "batt_cycles",
-        "batt_remain_cap",   # mAh
-        "batt_full_cap",     # mAh
-        # Charge limits
-        "max_charge_soc",
-        "min_dsg_soc",
-    )
-
-    def __init__(self, flat: dict[str, Any], watts_threshold: float) -> None:
-        def f(key: str) -> float | None:
-            return _coerce_float(flat.get(key))
-
-        def i(key: str) -> int | None:
-            v = flat.get(key)
-            if v is None:
-                return None
-            try:
-                return int(v)
-            except (ValueError, TypeError):
-                return None
-
-        def b(key: str) -> bool | None:
-            v = flat.get(key)
-            if v is None:
-                return None
-            try:
-                return bool(int(v))
-            except (ValueError, TypeError):
-                return None
-
-        self.soc: float | None = f("pd.soc")
-        self.watts_in: float | None = f("pd.wattsInSum")
-        self.watts_out: float | None = f("pd.wattsOutSum")
-        self.ac_in_watts: float | None = f("inv.inputWatts")
-        self.ac_out_watts: float | None = f("inv.outputWatts")
-        # EcoFlow sends these as millivolts (e.g. 253054 → 253.054 V)
-        self.ac_in_voltage: float | None = f("inv.acInVol")
-        self.ac_in_freq: float | None = f("inv.acInFreq")
-        self.ac_out_enabled: bool | None = b("inv.cfgAcEnabled")
-        self.ac_out_voltage: float | None = f("inv.invOutVol")   # millivolts
-        self.ac_out_freq: float | None = f("inv.invOutFreq")
-        # USB/DC 5V–12V outputs
-        self.usb_out_enabled: bool | None = b("pd.dcOutState")
-        # 12 V car port
-        self.dc_out_enabled: bool | None = b("pd.carState")
-        self.chg_state: int | None = i("bms_emsStatus.chgState")
-        self.chg_remain_min: float | None = f("bms_emsStatus.chgRemainTime")
-        self.dsg_remain_min: float | None = f("bms_emsStatus.dsgRemainTime")
-        self.inv_temp_c: float | None = f("inv.outTemp")
-        self.is_charging: bool | None = _is_charging(
-            flat, watts_threshold, flat.get("__previous_charging"),
-        )
-
-        # Solar / MPPT input
-        self.solar_watts: float | None = f("mppt.inWatts")
-
-        # Per-port output watts
-        self.usb1_watts: float | None = f("pd.usb1Watts")
-        self.usb2_watts: float | None = f("pd.usb2Watts")
-        self.qc_usb1_watts: float | None = f("pd.qcUsb1Watts")
-        self.qc_usb2_watts: float | None = f("pd.qcUsb2Watts")
-        self.typec1_watts: float | None = f("pd.typec1Watts")
-        self.typec2_watts: float | None = f("pd.typec2Watts")
-        self.car_watts: float | None = f("pd.carWatts")
-
-        # Battery health
-        self.batt_temp_c: float | None = f("bms_bmsStatus.temp")
-        self.batt_soh: int | None = i("bms_bmsStatus.soh")
-        self.batt_cycles: int | None = i("bms_bmsStatus.cycles")
-        self.batt_remain_cap: float | None = f("bms_bmsStatus.remainCap")  # mAh
-        self.batt_full_cap: float | None = f("bms_bmsStatus.fullCap")      # mAh
-
-        # Charge limits
-        self.max_charge_soc: int | None = i("bms_emsStatus.maxChargeSoc")
-        self.min_dsg_soc: int | None = i("bms_emsStatus.minDsgSoc")
-
-    @property
-    def has_data(self) -> bool:
-        return self.soc is not None or self.watts_in is not None
+            flat[name] = value
+    return flat
 
 
-# ---------------------------------------------------------------------------
-# Monitor
-# ---------------------------------------------------------------------------
+def parse_push(message: dict) -> dict[str, Any]:
+    """An MQTT message with the same keys a snapshot uses."""
+    params = message.get("params", message.get("param"))
+    if not isinstance(params, dict):
+        return {}
+    module = message.get("moduleType")
+    prefix = _TYPE_CODES.get(message.get("typeCode")) or _MODULES.get(module)
+    if prefix is None and module == 2:
+        prefix = "bms_emsStatus" if {"chgRemainTime", "chgState"} & params.keys() else "bms_bmsStatus"
+    return _flatten(params, prefix or "")
+
+
+def stable_client_id(access_key: str) -> str:
+    """The same MQTT client ID on every start: EcoFlow reportedly allows about ten new ones a day."""
+    try:
+        with open("/etc/machine-id") as f:
+            machine = f.read().strip()
+    except OSError:
+        machine = socket.gethostname()
+    return "ecoflowbot-" + hashlib.sha256(f"{machine}{access_key}".encode()).hexdigest()[:16]
+
+
+class Settled:
+    """A value that only changes once the new one has lasted."""
+
+    def __init__(self) -> None:
+        self.value: Any = None
+        self.since = 0.0
+        self._candidate: Any = None
+        self._candidate_since = 0.0
+
+    def update(self, raw: Any, now: float, hold: float) -> float | None:
+        """Returns how long the old value lasted when it changes, else None. The first value is silent."""
+        if self.value is None:
+            self.value = raw
+            return None
+        if raw == self.value:
+            self._candidate = None
+            return None
+        if raw != self._candidate:
+            self._candidate, self._candidate_since = raw, now
+        if now - self._candidate_since < hold:
+            return None
+        # since stays 0 for the first value: nobody saw when it began
+        lasted = self._candidate_since - self.since if self.since else 0.0
+        self.value, self.since, self._candidate = raw, self._candidate_since, None
+        return lasted
+
 
 class EcoFlowMonitor:
-    """
-    Connects to the EcoFlow MQTT broker and:
-      - Caches all incoming device telemetry in a DeviceState snapshot
-      - Detects charging ↔ not-charging transitions and fires callbacks
-      - Publishes control commands back to the device
-
-    All callbacks are invoked from paho's network thread — callers must be
-    thread-safe (e.g. asyncio.run_coroutine_threadsafe).
-    """
-
     def __init__(
         self,
-        credentials: MqttCredentials,
+        api: EcoFlowApi,
         device_sn: str,
-        watts_threshold: float,
-        on_charging_start: Callable[[DeviceState], None],
-        on_charging_stop: Callable[[DeviceState], None],
-        on_connect: Callable[[], None] | None = None,
-        on_disconnect: Callable[[], None] | None = None,
+        on_event: Callable[[str, DeviceState, float], None],
+        mode: str = LIVE,
+        poll_minutes: float = 5,
+        high_volts: float = 260,
+        ac_settings: dict[str, int] | None = None,
     ) -> None:
-        self._creds = credentials
-        self._device_sn = device_sn
-        self._watts_threshold = watts_threshold
-        self._on_charging_start = on_charging_start
-        self._on_charging_stop = on_charging_stop
-        self._on_connect_cb = on_connect
-        self._on_disconnect_cb = on_disconnect
+        self.mode = mode
+        self.poll_minutes = poll_minutes
+        self.error = ""  # why there's no fresh data, for the status embed
+        self._api, self._sn, self._on_event = api, device_sn, on_event
+        self._high_volts = high_volts
+        # -1 / 255 = leave the station's own setting alone
+        self._ac_settings = {"out_voltage": -1, "out_freq": 255, "xboost": 255, **(ac_settings or {})}
 
-        # Threading
-        self._lock = threading.Lock()
+        self._changed = threading.Condition()  # guards everything below
+        self._state = DeviceState(family=family_of(device_sn))
+        self._client: mqtt.Client | None = None
+        self._topic = ""
+        self._connected = self._refused = self._subscribed = False
+        self._switching = 0
+        self._last_data = 0.0  # last push or snapshot attempt; 0 = take one now
 
-        # Full device state cache (flat key→value)
-        self._flat: dict[str, Any] = {}
+        self._grid, self._offline, self._voltage = Settled(), Settled(), Settled()
+        self._refresh_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="ecoflow", daemon=True)
 
-        # Charging state machine
-        self._charging: bool | None = None
+    # ── Used by the bot (blocking: call from a worker thread) ──────────
 
-        # MQTT connected flag
-        self._connected: bool = False
+    def start(self) -> None:
+        self._thread.start()
 
-        # Topic shortcuts
-        self._quota_topic = f"/open/{credentials.username}/{device_sn}/quota"
-        self._set_topic = f"/open/{credentials.username}/{device_sn}/set"
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
 
-        self._client = self._build_client()
+    def state(self) -> DeviceState:
+        with self._changed:
+            s = self._state
+            return DeviceState(dict(s.values), s.family, s.name, s.online, s.updated_at)
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
+    def set_mode(self, mode: str) -> None:
+        with self._changed:
+            self.mode = mode
+            self._sync_pushes()
 
-    def _build_client(self) -> mqtt.Client:
-        client_id = f"OPEN_API_{uuid.uuid4().hex[:12].upper()}"
+    def refresh(self) -> DeviceState:
+        """Take a snapshot now. Raises EcoFlowError."""
+        with self._refresh_lock:
+            try:
+                device = self._api.device(self._sn)
+                values = _flatten(self._api.snapshot(self._sn))
+            except EcoFlowError as exc:
+                self.error = str(exc)
+                raise
+            finally:
+                with self._changed:
+                    self._last_data = time.time()
+            with self._changed:
+                self._state.values.update(values)
+                self._state.online = str(device.get("online")) == "1"
+                self._state.name = device.get("deviceName") or device.get("productName") or "EcoFlow"
+                if self._state.online:
+                    self._state.updated_at = time.time()
+                self.error = ""
+                self._changed.notify_all()
+        return self.state()
+
+    def switch(self, output: str, on: bool) -> bool:
+        """Turn "ac", "usb" or "dc" on or off. True once the station confirms, False if it doesn't."""
+        with self._changed:
+            if not self._connected:
+                raise EcoFlowError("Not connected to EcoFlow")
+            if self._state.online is False:
+                raise EcoFlowError("The station is offline")
+            if self._state.output(output) is None:
+                raise EcoFlowError("This station doesn't have that output")
+            self._switching += 1
+            try:
+                self._sync_pushes()  # listen first, so the answer isn't missed
+                # qos 0: never deliver a command late, after a reconnect
+                self._client.publish(f"{self._topic}/set", json.dumps(self._command(output, on)), qos=0)
+                logger.info("Turning %s %s", output, "on" if on else "off")
+                confirmed = self._changed.wait_for(lambda: self._state.output(output) is on, CONFIRM_SECONDS)
+            finally:
+                self._switching -= 1
+                self._sync_pushes()
+        return confirmed or self.refresh().output(output) is on
+
+    # ── Commands ───────────────────────────────────────────────────────
+
+    def _command(self, output: str, on: bool) -> dict:
+        max_model = self._state.family == "delta2max"
+        module, operate, params = {
+            "ac": (3 if max_model else 5, "acOutCfg", self._ac_settings),
+            "usb": (1, "dcOutCfg", {}),
+            "dc": (5, "mpptCar", {}),
+        }[output]
+        message = {
+            "id": random.randint(100_000, 999_999), "version": "1.0",
+            "moduleType": module, "operateType": operate, "params": {"enabled": int(on), **params},
+        }
+        if max_model and output != "dc":
+            message["moduleSn"] = self._sn
+        return message
+
+    # ── MQTT (paho's thread) ───────────────────────────────────────────
+
+    def _sync_pushes(self) -> None:
+        """Subscribe to the pushes only while something needs them. Call with the lock held."""
+        want = self.mode == LIVE or self._switching > 0
+        if self._connected and want != self._subscribed:
+            topic = f"{self._topic}/quota"
+            self._client.subscribe(topic, 1) if want else self._client.unsubscribe(topic)
+            self._subscribed = want
+
+    def _on_connect(self, client, userdata, flags, reason, properties) -> None:
+        with self._changed:
+            self._connected, self._subscribed = not reason.is_failure, False
+            self._refused = reason.is_failure
+            if reason.is_failure:
+                logger.error("EcoFlow refused the MQTT login: %s", reason)
+                return
+            logger.info("MQTT connected")
+            client.subscribe(f"{self._topic}/status", 1)
+            self._sync_pushes()
+
+    def _on_disconnect(self, client, userdata, flags, reason, properties) -> None:
+        with self._changed:
+            self._connected = self._subscribed = False
+        if not self._stop.is_set():
+            logger.warning("MQTT disconnected (%s), reconnecting", reason)
+
+    def _on_message(self, client, userdata, message) -> None:
         try:
-            client = mqtt.Client(
-                callback_api_version=mqtt.CallbackAPIVersion.VERSION1,
-                client_id=client_id,
-                protocol=mqtt.MQTTv311,
-            )
-        except AttributeError:
-            client = mqtt.Client(client_id=client_id, protocol=mqtt.MQTTv311)
+            body = json.loads(message.payload.decode("utf-8", "ignore"))
+        except ValueError:
+            return
+        if not isinstance(body, dict):
+            return
+        with self._changed:
+            if message.topic.endswith("/status"):
+                status = (body.get("params") or {}).get("status")
+                if str(status) == "0":
+                    self._state.online = False
+                elif status is not None and not self._state.online:
+                    self._last_data = 0  # back: the values we hold are old, take a snapshot
+                return
+            values = parse_push(body)
+            if not values:
+                return
+            self._state.values.update(values)
+            if self._state.online:
+                self._state.updated_at = self._last_data = time.time()
+            else:
+                self._last_data = 0
+            self._changed.notify_all()
 
-        client.username_pw_set(self._creds.username, self._creds.password)
-        client.tls_set(cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+    # ── Background loop ────────────────────────────────────────────────
 
+    def _connect(self) -> None:
+        self.refresh()
+        login = self._api.mqtt_credentials()
+        self._topic = f"/open/{login.username}/{self._sn}"
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=stable_client_id(self._api.access_key), protocol=mqtt.MQTTv311,
+        )
+        client.username_pw_set(login.username, login.password)
+        if login.tls:
+            client.tls_set_context(ssl.create_default_context())
+        client.reconnect_delay_set(2, 120)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message
-        return client
+        self._refused = False
+        self._client = client
+        client.connect_async(login.host, login.port, keepalive=60)
+        client.loop_start()
 
-    def _on_connect(self, client, userdata, flags, rc):
-        if rc == 0:
-            logger.info("MQTT connected — subscribing to %s", self._quota_topic)
-            client.subscribe(self._quota_topic, qos=1)
-            with self._lock:
-                self._connected = True
-            if self._on_connect_cb:
-                self._on_connect_cb()
-        else:
-            logger.error("MQTT connection failed (rc=%d)", rc)
+    def _disconnect(self) -> None:
+        if self._client:
+            self._client.disconnect()
+            self._client.loop_stop()
+            with self._changed:
+                self._connected = self._subscribed = False
 
-    def _on_disconnect(self, client, userdata, rc):
-        with self._lock:
-            self._connected = False
-        if rc != 0:
-            logger.warning("Unexpected MQTT disconnect (rc=%d), reconnecting…", rc)
-        if self._on_disconnect_cb:
-            self._on_disconnect_cb()
+    def _run(self) -> None:
+        delay = 10
+        while not self._stop.is_set():
+            started = time.time()
+            try:
+                self._connect()
+                while not self._refused and not self._stop.wait(TICK):
+                    self._tick()
+            except EcoFlowError as exc:
+                logger.error("%s", exc)
+            except Exception:
+                logger.exception("EcoFlow monitor failed")
+            self._disconnect()
+            # A refused login gets fresh credentials on the next round, more slowly each time
+            delay = 10 if time.time() - started > 600 else min(delay * 2, 600)
+            self._stop.wait(delay)
 
-    # Module-type → key-prefix mapping.
-    # The REST API returns keys like "pd.soc", "inv.inputWatts", etc.,
-    # but MQTT sends them without the prefix under a `moduleType` field.
-    _MODULE_PREFIX: dict[int, str] = {
-        1: "pd",
-        2: "bms_emsStatus",
-        3: "inv",
-        5: "mppt",
-    }
+    def _tick(self) -> None:
+        every = QUIET_SECONDS if self.mode == LIVE else self.poll_minutes * 60
+        if time.time() - self._last_data > every:
+            try:
+                self.refresh()
+            except EcoFlowError as exc:
+                logger.warning("%s", exc)
+        self._detect()
 
-    # Keys that identify bms_bmsStatus vs bms_emsStatus when moduleType == 2
-    _BMS_STATUS_KEYS = {"soc", "vol", "amp", "cycles", "soh", "temp",
-                        "maxCellVol", "minCellVol", "maxCellTemp", "minCellTemp",
-                        "f32ShowSoc", "remainCap", "fullCap", "designCap"}
+    def _detect(self) -> None:
+        now, state = time.time(), self.state()
+        if state.online is not None:
+            lasted = self._offline.update(not state.online, now, 0 if state.online else OFFLINE_SETTLE)
+            if lasted is not None:
+                self._emit("online" if state.online else "offline", state, lasted)
+        if not state.online:
+            return  # old values say nothing about the grid
+        if state.grid is not None:
+            lasted = self._grid.update(state.grid, now, GRID_SETTLE)
+            if lasted is not None:
+                self._emit("grid_restored" if state.grid else "grid_lost", state, lasted)
+        volts = state.grid_volts
+        if volts is not None:
+            if self._voltage.value is None:
+                self._voltage.value = False  # high at startup is worth an alert too
+            if not state.grid:
+                self._voltage.value = False  # no grid, nothing to say about it
+                return
+            limit = self._high_volts - (VOLTAGE_MARGIN if self._voltage.value else 0)
+            high = volts > limit
+            if self._voltage.update(high, now, GRID_SETTLE if high else VOLTAGE_CLEAR) is not None:
+                self._emit("voltage_high" if high else "voltage_normal", state, 0)
 
-    def _on_message(self, client, userdata, msg):
+    def _emit(self, name: str, state: DeviceState, seconds: float) -> None:
+        logger.info("%s (battery %s%%, grid %s V)", name, state.soc, state.grid_volts)
         try:
-            payload = json.loads(msg.payload.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            logger.debug("Bad MQTT payload: %s", exc)
-            return
-
-        params = payload.get("params", payload)
-        incoming = _flatten(params)
-
-        # ── Determine the correct key prefix from moduleType ──────────
-        module_type = payload.get("moduleType")
-        prefix = self._MODULE_PREFIX.get(module_type, "") if module_type is not None else ""
-
-        # moduleType 2 is ambiguous: could be bms_emsStatus OR bms_bmsStatus.
-        # Disambiguate by checking whether the keys look like cell-level data.
-        if module_type == 2 and incoming.keys() & self._BMS_STATUS_KEYS:
-            prefix = "bms_bmsStatus"
-
-        # Prepend prefix to every key so the cache matches the REST format.
-        if prefix:
-            incoming = {f"{prefix}.{k}": v for k, v in incoming.items()}
-
-        logger.debug(
-            "MQTT moduleType=%s → prefix=%s, %d keys",
-            module_type, prefix or "(none)", len(incoming),
-        )
-
-        with self._lock:
-            self._flat.update(incoming)
-            flat_snapshot = dict(self._flat)
-            previous = self._charging
-
-        # Thread previous state into DeviceState so _is_charging can apply hysteresis.
-        flat_snapshot["__previous_charging"] = previous
-        state = DeviceState(flat_snapshot, self._watts_threshold)
-
-        if state.is_charging is None:
-            return
-
-        with self._lock:
-            self._charging = state.is_charging
-
-        # First message — establish baseline without notifying
-        if previous is None:
-            logger.info(
-                "Initial state: %s | SOC=%s%% | In=%sW | Out=%sW",
-                "charging" if state.is_charging else "idle",
-                state.soc, state.watts_in, state.watts_out,
-            )
-            return
-
-        if state.is_charging and not previous:
-            logger.info("Charging STARTED | SOC=%s%% | In=%sW", state.soc, state.watts_in)
-            self._on_charging_start(state)
-        elif not state.is_charging and previous:
-            logger.info("Charging STOPPED | SOC=%s%%", state.soc)
-            self._on_charging_stop(state)
-
-    # ------------------------------------------------------------------
-    # Command publishing
-    # ------------------------------------------------------------------
-
-    def publish_command(
-        self,
-        operate_type: str,
-        module_type: int,
-        params: dict[str, Any],
-    ) -> bool:
-        """
-        Publish a set-command to the device via MQTT.
-
-        Returns True if the message was queued, False if not connected.
-        """
-        if not self._connected:
-            logger.warning("Cannot send command — MQTT not connected")
-            return False
-
-        payload = {
-            "id": str(random.randint(100_000, 999_999)),
-            "version": "1.0",
-            "moduleType": module_type,
-            "operateType": operate_type,
-            "params": params,
-        }
-        result = self._client.publish(self._set_topic, json.dumps(payload), qos=1)
-        logger.info(
-            "Command sent → %s (moduleType=%d, params=%s) rc=%d",
-            operate_type, module_type, params, result.rc,
-        )
-        return result.rc == mqtt.MQTT_ERR_SUCCESS
-
-    async def set_ac_output(
-        self,
-        enabled: bool,
-        voltage: int = 230,
-        freq: int = 1,
-        xboost: bool = True,
-    ) -> bool:
-        """
-        Enable or disable AC output.
-
-        All four params must be sent together — partial updates are ignored
-        by the firmware. Set freq=1 for 50 Hz (most of the world), freq=2 for 60 Hz (North America).
-        """
-        return self.publish_command(
-            operate_type="acOutCfg",
-            module_type=5,
-            params={
-                "enabled": int(enabled),
-                "xboost": int(xboost),
-                "out_voltage": voltage,
-                "out_freq": freq,
-            },
-        )
-
-    async def set_usb_output(self, enabled: bool) -> bool:
-        """Enable or disable USB / DC 5 V–12 V output ports."""
-        return self.publish_command(
-            operate_type="dcOutCfg",
-            module_type=1,
-            params={"enabled": int(enabled)},
-        )
-
-    async def set_dc_car_output(self, enabled: bool) -> bool:
-        """Enable or disable the 12 V car / cigarette-lighter port."""
-        return self.publish_command(
-            operate_type="mpptCar",
-            module_type=5,
-            params={"enabled": int(enabled)},
-        )
-
-    # ------------------------------------------------------------------
-    # Public accessors
-    # ------------------------------------------------------------------
-
-    async def get_state(self) -> DeviceState:
-        """Return a snapshot of the latest cached device state."""
-        with self._lock:
-            flat_snapshot = dict(self._flat)
-        return DeviceState(flat_snapshot, self._watts_threshold)
-
-    @property
-    async def is_connected(self) -> bool:
-        with self._lock:
-            return self._connected
-
-    @property
-    async def current_charging(self) -> bool | None:
-        """Current charging state (None if not yet determined)."""
-        with self._lock:
-            return self._charging
-
-    def start(self) -> None:
-        logger.info("Connecting to %s:%d", self._creds.host, self._creds.port)
-        self._client.connect(self._creds.host, self._creds.port, keepalive=60)
-        self._client.loop_start()
-
-    def stop(self) -> None:
-        self._client.loop_stop()
-        self._client.disconnect()
+            self._on_event(name, state, seconds)
+        except Exception:
+            logger.exception("Event handler failed")

@@ -1,46 +1,34 @@
 # EcoFlow Discord Bot
 
-A Discord bot that monitors an EcoFlow power station in real time via the official EcoFlow Open API and notifies you when charging starts or stops — useful anywhere with unreliable grid power.
+A Discord bot that monitors an EcoFlow power station in real time via the official EcoFlow Open API and tells you when grid power goes or comes back. Useful anywhere with unreliable grid power.
 
 Originally built to deal with frequent load-shedding and grid instability, where knowing the exact moment power is restored (and the battery starts charging) or cut out again matters for planning.
 
 ## Features
 
-- **Automatic notifications** — sends a rich embed to your channel (and optionally a DM) the moment grid power is restored or lost
-- **Real-time status** — `/status` shows battery %, input/output watts, AC input voltage, estimated charge/discharge time, temperature, and output switch states
-- **Remote control** — toggle AC output, USB/DC ports, and the 12 V car port directly from Discord
-- **Resilient connection** — paho-mqtt handles automatic MQTT reconnection; the bot resumes monitoring after network blips
+- **Outage alerts**: a message in your channel (and optionally a DM) when the grid goes or comes back, with how long it lasted. Judged by voltage, so it also works when the battery is full.
+- **High voltage alert**: when the grid goes above a limit you set
+- **Offline alert**: when the station stops reporting, since an outage can take your router down too
+- **Status with buttons**: battery, grid, power in and out, and how old the reading is. Each output button shows its state, and turning one off takes a second press.
+- **Honest switching**: the bot only says an output changed once the station confirms it
+- **Live or data saver**: updates every few seconds, or one check every few minutes
 
 ## Slash Commands
 
 | Command | Description |
 |---|---|
-| `/status` | Full device status embed |
-| `/ac on\|off` | Turn the AC output inverter on or off |
-| `/usb on\|off` | Turn USB / 5 V–12 V DC ports on or off |
-| `/dc on\|off` | Turn the 12 V car / cigarette-lighter port on or off |
+| `/status` | Battery, grid and outputs, with buttons to refresh, see details and switch things |
+| `/ac on\|off` | Turn the AC output on or off |
+| `/usb on\|off` | Turn the USB ports on or off |
+| `/dc on\|off` | Turn the 12 V car port on or off |
+| `/mode live\|saver` | Live updates, or a check every few minutes |
 
 ## How It Works
 
-```
-Discord ◄──────────────────────────────────── bot.py
-                                                  │
-                 EcoFlow REST API                 │  on_ready
-          ┌──── GET /iot-open/sign/certification ─┤
-          │     (HMAC-SHA256 signed)              │
-          ▼                                       │
-     MQTT credentials                             │
-          │                                       │
-          ▼                                       ▼
-  mqtt-e.ecoflow.com:8883               EcoFlowMonitor (thread)
-  /open/{account}/{sn}/quota  ──push──► state cache + transition detection
-  /open/{account}/{sn}/set    ◄─pub──── set_ac_output / set_usb_output / …
-```
-
-1. On startup, the bot calls the EcoFlow REST API (signed with your Access Key + Secret Key) to get short-lived MQTT credentials.
-2. It subscribes to the device's telemetry topic (`/open/{account}/{sn}/quota`) and caches all incoming fields.
-3. State transitions (not-charging → charging, and vice versa) trigger Discord embeds in the configured channel.
-4. Slash commands read from the same live cache for `/status`, and publish commands to the `/set` topic for toggles.
+1. The bot gets a full snapshot and an MQTT login from the EcoFlow REST API (HMAC-SHA256 signed).
+2. In live mode it subscribes to the station's updates. In saver mode it takes a snapshot every few minutes and only listens while a switch waits for confirmation.
+3. A change has to last a few seconds before it becomes an alert, so a flicker doesn't spam you.
+4. If EcoFlow is unreachable or the login expires, it retries with new credentials.
 
 ## Requirements
 
@@ -108,7 +96,7 @@ DISCORD_DM_USER_ID=0
 python bot.py
 ```
 
-You should see the bot come online in Discord and post a "Connected to EcoFlow data stream" message.
+You should see the bot come online in Discord. It only posts in the channel when something happens; use `/status` to check it.
 
 ## Configuration Reference
 
@@ -122,11 +110,14 @@ All configuration is via environment variables (`.env` file).
 | `DISCORD_TOKEN` | Yes | — | Discord bot token |
 | `DISCORD_CHANNEL_ID` | Yes | — | Channel ID for notifications |
 | `DISCORD_DM_USER_ID` | No | `0` | User ID for DM notifications (0 = disabled) |
+| `DISCORD_ALLOWED_USER_IDS` | No | empty | Who may switch outputs and change the mode, comma separated (empty = everyone in the server) |
 | `ECOFLOW_API_HOST` | No | `https://api.ecoflow.com` | Use `https://api-e.ecoflow.com` for Europe |
-| `CHARGING_WATTS_THRESHOLD` | No | `10` | Min input watts to count as charging |
-| `AC_OUT_VOLTAGE` | No | `230` | AC output voltage sent with `/ac` command |
-| `AC_OUT_FREQ` | No | `1` | AC output frequency: `1` = 50 Hz, `2` = 60 Hz |
-| `AC_XBOOST` | No | `true` | Enable X-Boost with `/ac on` |
+| `ECOFLOW_MODE` | No | `live` | Starting mode, `live` or `saver` |
+| `ECOFLOW_POLL_MINUTES` | No | `5` | Minutes between checks in saver mode |
+| `HIGH_VOLTAGE_ALERT` | No | `260` | Alert above this grid voltage (about 135 on a 120 V grid) |
+| `AC_OUT_VOLTAGE` | No | keep | AC output voltage sent when switching AC |
+| `AC_OUT_FREQ` | No | keep | AC output frequency: `1` = 50 Hz, `2` = 60 Hz |
+| `AC_XBOOST` | No | keep | Turn X-Boost on or off when switching AC |
 
 ## Running as a Service (Linux)
 
@@ -153,11 +144,13 @@ journalctl -u ecoflowbot -f          # follow logs
 
 ```
 ecoflowbot/
-├── bot.py              Discord bot — slash commands, notification embeds, lifecycle
+├── bot.py              Discord bot: slash commands, alerts, lifecycle
+├── ui.py               Embeds and buttons
 ├── config.py           Environment variable loading and validation
 ├── ecoflow/
-│   ├── auth.py         HMAC-SHA256 REST auth → MQTT credential retrieval
-│   └── monitor.py      MQTT client — telemetry cache, state transitions, command publishing
+│   ├── auth.py         Signed REST API client
+│   ├── monitor.py      Connection, live and saver modes, outage detection, switching
+│   └── state.py        Raw fields as typed values
 ├── setup.sh            Install / update systemd service (run with sudo)
 ├── .env.example        Configuration template (copy to .env)
 ├── requirements.txt    Python dependencies
@@ -166,7 +159,7 @@ ecoflowbot/
 
 ## Supported Devices
 
-Any EcoFlow power station accessible via the [EcoFlow Open API](https://developer.ecoflow.com) should work. Tested field names are from the Delta 2 / Delta 2 Max series. If your device reports different field names, the bot will still receive all telemetry — check the logs for the raw field names and open an issue or PR to add support.
+Delta 2, Delta 2 Max and River 2 models. Other stations on the [EcoFlow Open API](https://developer.ecoflow.com) show whatever readings use the same field names. Open an issue or PR to add yours.
 
 ## Contributing
 
